@@ -1,0 +1,29 @@
+package com.example.litecall
+
+import android.app.*
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+
+// Keeps LiteCall running (mic, camera, Bluetooth link) when you leave the app.
+class CallService : Service() {
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel("call", "Active call", NotificationManager.IMPORTANCE_LOW))
+        val pi = PendingIntent.getActivity(this, 0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
+        val n = Notification.Builder(this, "call").setContentTitle("LiteCall")
+            .setContentText("Call or Bluetooth link active. Tap to open.")
+            .setSmallIcon(android.R.drawable.ic_menu_call).setContentIntent(pi).setOngoing(true).build()
+        try {
+            if (Build.VERSION.SDK_INT >= 30)
+                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            else startForeground(1, n)
+        } catch (e: Exception) { stopSelf() }
+        return START_NOT_STICKY
+    }
+}

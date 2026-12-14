@@ -1,0 +1,147 @@
+package com.example.litecall
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.*
+import android.content.Intent
+import android.bluetooth.*
+import android.content.pm.PackageManager
+import android.media.*
+import android.os.*
+import android.webkit.*
+import org.json.*
+import java.io.*
+import java.util.UUID
+
+// One app: the LiteCall page is the whole UI. Video = WebRTC (internet/Wi-Fi).
+// Text + voice can also go over Bluetooth through the "Android" bridge below.
+// Bluetooth frame: [type:1][length:2][payload]. type 0 = text JSON, 1 = audio (8 kHz 16-bit mono PCM)
+@SuppressLint("MissingPermission", "SetJavaScriptEnabled", "JavascriptInterface")
+class MainActivity : Activity() {
+    private val uuid = UUID.fromString("8b3c1f20-6d2a-4a55-9b7e-4c1f0a5e7d11")
+    private val adapter: BluetoothAdapter? by lazy { (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter }
+    private var out: DataOutputStream? = null
+    private var sock: BluetoothSocket? = null
+    @Volatile private var visible = true
+    private var msgId = 10
+    @Volatile private var calling = false
+    private lateinit var web: WebView
+
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        web = WebView(this).apply {
+            fitsSystemWindows = true
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(r: PermissionRequest) { runOnUiThread { r.grant(r.resources) } }
+            }
+            addJavascriptInterface(Bridge(), "Android")
+        }
+        setContentView(web)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("msgs", "Messages", NotificationManager.IMPORTANCE_DEFAULT))
+        val html = assets.open("litecall.html").bufferedReader().use { it.readText() }
+        web.loadDataWithBaseURL("https://litecall.local/", html, "text/html", "utf-8", null)
+        val need = mutableListOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= 31) need += Manifest.permission.BLUETOOTH_CONNECT
+        if (Build.VERSION.SDK_INT >= 33) need += Manifest.permission.POST_NOTIFICATIONS
+        val miss = need.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (miss.isNotEmpty()) requestPermissions(miss.toTypedArray(), 1)
+    }
+
+    override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) { js("loadBt()") }
+
+    override fun onStart() { super.onStart(); visible = true }
+    override fun onStop() { super.onStop(); visible = false }
+    // Back button keeps the call/Bluetooth link running in the background
+    override fun onBackPressed() { moveTaskToBack(true) }
+
+    // Foreground service keeps the process (mic, Bluetooth, network) alive in the background
+    private fun alive(on: Boolean) {
+        try {
+            val i = Intent(this, CallService::class.java)
+            if (on) startForegroundService(i) else stopService(i)
+        } catch (_: Exception) {}
+    }
+
+    private fun js(code: String) = runOnUiThread { web.evaluateJavascript(code, null) }
+
+    inner class Bridge {
+        @JavascriptInterface fun btDevices(): String = try {
+            JSONArray().also { a -> adapter?.bondedDevices?.forEach { a.put(JSONObject().put("n", it.name ?: it.address).put("a", it.address)) } }.toString()
+        } catch (e: Exception) { "[]" }
+
+        @JavascriptInterface fun keepAlive(on: Boolean) = alive(on)
+        @JavascriptInterface fun btClose() { try { sock?.close() } catch (_: Exception) {} }
+        @JavascriptInterface fun push(title: String, text: String) {
+            if (visible) return
+            val pi = PendingIntent.getActivity(this@MainActivity, 0,
+                Intent(this@MainActivity, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
+            val n = Notification.Builder(this@MainActivity, "msgs").setContentTitle(title).setContentText(text)
+                .setSmallIcon(android.R.drawable.sym_action_chat).setContentIntent(pi).setAutoCancel(true).build()
+            getSystemService(NotificationManager::class.java).notify(msgId++, n)
+        }
+
+        @JavascriptInterface fun btHost() {
+            alive(true)
+            js("toast('Waiting for friend...')")
+            Thread {
+                try { val srv = adapter!!.listenUsingRfcommWithServiceRecord("LiteCall", uuid); val s = srv.accept(); srv.close(); attach(s) }
+                catch (e: Exception) { js("onBtState('failed')") }
+            }.start()
+        }
+
+        @JavascriptInterface fun btConnect(addr: String) {
+            alive(true)
+            Thread {
+                try { val s = adapter!!.getRemoteDevice(addr).createRfcommSocketToServiceRecord(uuid); s.connect(); attach(s) }
+                catch (e: Exception) { js("onBtState('failed')") }
+            }.start()
+        }
+
+        @JavascriptInterface fun btSend(json: String) = send(0, json.toByteArray())
+
+        @JavascriptInterface fun btVoice(on: Boolean) { if (on) startVoice() else calling = false }
+    }
+
+    private fun attach(s: BluetoothSocket) {
+        sock = s
+        out = DataOutputStream(BufferedOutputStream(s.outputStream))
+        js("onBtState('connected')")
+        val inp = DataInputStream(BufferedInputStream(s.inputStream))
+        var track: AudioTrack? = null
+        try {
+            while (true) {
+                val t = inp.readUnsignedByte(); val n = inp.readUnsignedShort()
+                val b = ByteArray(n); inp.readFully(b)
+                if (t == 0) js("onBtText(${JSONObject.quote(String(b))})") else {
+                    if (track == null) {
+                        val min = AudioTrack.getMinBufferSize(8000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                        track = AudioTrack(AudioManager.STREAM_VOICE_CALL, 8000, AudioFormat.CHANNEL_OUT_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT, min * 2, AudioTrack.MODE_STREAM).also { it.play() }
+                    }
+                    track.write(b, 0, n)
+                }
+            }
+        } catch (e: IOException) { }
+        finally { track?.release(); calling = false; out = null; try { s.close() } catch (_: Exception) {}; js("onBtState('disconnected')") }
+    }
+
+    @Synchronized private fun send(type: Int, b: ByteArray) {
+        try { out?.apply { writeByte(type); writeShort(b.size); write(b); flush() } } catch (_: IOException) {}
+    }
+
+    private fun startVoice() {
+        if (out == null) return
+        calling = true
+        Thread {
+            val min = AudioRecord.getMinBufferSize(8000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 8000,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 640))
+            val buf = ByteArray(320) // 20 ms
+            try { rec.startRecording(); while (calling) { val r = rec.read(buf, 0, 320); if (r > 0) send(1, buf.copyOf(r)) } }
+            catch (_: Exception) {} finally { rec.release() }
+        }.start()
+    }
+}
