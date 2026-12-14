@@ -16,6 +16,23 @@ jobs:
           mv CallService.kt.txt app/src/main/java/com/example/litecall/CallService.kt
           mv AndroidManifest.xml app/src/main/
           mv litecall.html app/src/main/assets/
+          mkdir -p app/src/main/res/mipmap-anydpi-v26 app/src/main/res/drawable app/src/main/res/values
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'X'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@color/ic_bg"/>
+            <foreground android:drawable="@drawable/ic_fg"/>
+          </adaptive-icon>
+          X
+          cat > app/src/main/res/values/colors.xml <<'X'
+          <resources><color name="ic_bg">#0B5CFF</color></resources>
+          X
+          cat > app/src/main/res/drawable/ic_fg.xml <<'X'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#FFFFFF" android:pathData="M34,42h28a4,4 0 0 1 4,4v16a4,4 0 0 1 -4,4h-28a4,4 0 0 1 -4,-4v-16a4,4 0 0 1 4,-4z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M66,50l12,-7v22l-12,-7z"/>
+          </vector>
+          X
+          sed -i 's|android:label="LiteCall"|android:label="LiteCall" android:icon="@mipmap/ic_launcher"|' app/src/main/AndroidManifest.xml
           echo 'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }' > settings.gradle.kts
           echo 'dependencyResolutionManagement { repositories { google(); mavenCentral() } }' >> settings.gradle.kts
           echo 'rootProject.name = "LiteCall"' >> settings.gradle.kts
